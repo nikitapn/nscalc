@@ -193,7 +193,7 @@ private final class ScriptParser {
             if nSum > 0 {
                 let nitrogenPercent = nitrogenMass / totalMass * 100 * purityMultiplier
                 let no3Percent = formula.no3Count / nSum * nitrogenPercent
-                let nh4Percent = formula.nh4Count / nSum * nitrogenPercent
+                let nh4Percent = (formula.nh4Count + formula.nh2Count) / nSum * nitrogenPercent
                 try setNitrogen(no3Percent: no3Percent, nh4Percent: nh4Percent, elements: &elements)
             }
         }
@@ -233,8 +233,12 @@ private final class ScriptParser {
         if elements[1] != 0, nh4Percent != 0 {
             throw ParserError.message("N-NH4 redefinition")
         }
-        elements[0] = no3Percent
-        elements[1] = nh4Percent
+        if no3Percent != 0 {
+            elements[0] = no3Percent
+        }
+        if nh4Percent != 0 {
+            elements[1] = nh4Percent
+        }
     }
 
     private func parseBottle(_ text: String) throws -> Int64 {
@@ -572,23 +576,35 @@ private final class ChemicalFormulaParser {
                 guard symbol == "N", offset + 1 < nodes.count else {
                     continue
                 }
-                guard case .atom(let nextSymbol, let nextCount) = nodes[offset + 1] else {
-                    continue
-                }
-
-                if nextSymbol == "H", nextCount == 2 {
-                    nh2Count += Double(count)
-                }
-                if nextSymbol == "H", nextCount == 4 {
-                    nh4Count += Double(count)
-                }
-                if nextSymbol == "O", nextCount == 3 {
-                    no3Count += Double(count)
+                if let nitrogenCounts = nitrogenGroupCounts(from: nodes[offset + 1]) {
+                    let multiplier = Double(count)
+                    nh2Count += multiplier * nitrogenCounts.nh2
+                    nh4Count += multiplier * nitrogenCounts.nh4
+                    no3Count += multiplier * nitrogenCounts.no3
                 }
             }
         }
 
         return ParsedFormula(elements: elements, nh2Count: nh2Count, nh4Count: nh4Count, no3Count: no3Count)
+    }
+
+    private func nitrogenGroupCounts(from node: FormulaNode) -> (nh2: Double, nh4: Double, no3: Double)? {
+        switch node {
+        case .atom(let nextSymbol, let nextCount):
+            if nextSymbol == "H", nextCount == 2 { return (1, 0, 0) }
+            if nextSymbol == "H", nextCount == 4 { return (0, 1, 0) }
+            if nextSymbol == "O", nextCount == 3 { return (0, 0, 1) }
+            return nil
+        case .group(let innerNodes, let groupCount):
+            guard innerNodes.count == 1, case .atom(let innerSymbol, let innerCount) = innerNodes[0] else {
+                return nil
+            }
+            let totalCount = innerCount * groupCount
+            if innerSymbol == "H", totalCount == 2 { return (1, 0, 0) }
+            if innerSymbol == "H", totalCount == 4 { return (0, 1, 0) }
+            if innerSymbol == "O", totalCount == 3 { return (0, 0, 1) }
+            return nil
+        }
     }
 
     private func matches(_ string: String) -> Bool {
@@ -634,7 +650,7 @@ private final class ExpressionParser {
             index += 1
             let nextMinPrecedence = op == "^" ? precedence : precedence + 1
             let rhs = try parseExpression(minPrecedence: nextMinPrecedence)
-            lhs = apply(op, lhs, rhs)
+            lhs = try apply(op, lhs, rhs)
         }
 
         return lhs
@@ -746,20 +762,28 @@ private final class ExpressionParser {
         }
     }
 
-    private func apply(_ op: Character, _ lhs: Double, _ rhs: Double) -> Double {
+    private func apply(_ op: Character, _ lhs: Double, _ rhs: Double) throws -> Double {
+        let result: Double
         switch op {
         case "+":
-            return lhs + rhs
+            result = lhs + rhs
         case "-":
-            return lhs - rhs
+            result = lhs - rhs
         case "*":
-            return lhs * rhs
+            result = lhs * rhs
         case "/":
-            return lhs / rhs
+            guard rhs != 0 else {
+                throw ParserError.message("division by zero in expression")
+            }
+            result = lhs / rhs
         case "^":
-            return Foundation.pow(lhs, rhs)
+            result = Foundation.pow(lhs, rhs)
         default:
             return lhs
         }
+        guard result.isFinite else {
+            throw ParserError.message("non-finite result in expression")
+        }
+        return result
     }
 }

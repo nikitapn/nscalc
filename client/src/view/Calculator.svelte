@@ -207,6 +207,13 @@
         Ca: row.fertilizer.elements[4] ?? 0,
         Mg: row.fertilizer.elements[5] ?? 0,
         S: row.fertilizer.elements[6] ?? 0,
+        Cl: row.fertilizer.elements[7] ?? 0,
+        Fe: row.fertilizer.elements[8] ?? 0,
+        Zn: row.fertilizer.elements[9] ?? 0,
+        B: row.fertilizer.elements[10] ?? 0,
+        Mn: row.fertilizer.elements[11] ?? 0,
+        Cu: row.fertilizer.elements[12] ?? 0,
+        Mo: row.fertilizer.elements[13] ?? 0,
       },
     }));
   });

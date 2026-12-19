@@ -1,5 +1,5 @@
 export type ElementKey = "NO3" | "NH4" | "P" | "K" | "Ca" | "Mg" | "S" | "Cl" | "Fe" | "Zn" | "B" | "Mn" | "Cu" | "Mo";
-export type FertilizerElementKey = "N" | "NO3" | "NH4" | "P" | "K" | "Ca" | "Mg" | "S";
+export type FertilizerElementKey = "N" | ElementKey;
 export type SolutionElements = Record<ElementKey, number>;
 
 export type FertilizerInput = {
@@ -38,8 +38,8 @@ export type SolveResult = {
 export const elementOrder: ElementKey[] = ["NO3", "NH4", "P", "K", "Ca", "Mg", "S", "Cl", "Fe", "Zn", "B", "Mn", "Cu", "Mo"];
 
 const atomicMassByElement: Record<ElementKey, number> = {
-  NO3: 62.0049,
-  NH4: 18.0385,
+  NO3: 14.0067,
+  NH4: 14.0067,
   P: 30.9738,
   K: 39.0983,
   Ca: 40.078,
@@ -96,11 +96,13 @@ export function computeSolutionEc(elements: SolutionElements): SolutionEc {
     toMillimoles("P", elements.P) -
     toMillimoles("Cl", elements.Cl);
 
+  const averageMeq = (cations - anions) / 2;
+
   return {
     cations,
     anions,
     deltaCa: anions + cations,
-    ec: 0.095 * -anions + 0.19,
+    ec: averageMeq > 0 ? 0.095 * averageMeq + 0.19 : 0,
   };
 }
 
@@ -125,11 +127,12 @@ export function computeElementsFromDoses(fertilizers: FertilizerInput[], doses: 
       result.NO3 += fertilizerPercentageToPpm(nitrogenTotal) * dose * nitrogenSplit.no3;
       result.NH4 += fertilizerPercentageToPpm(nitrogenTotal) * dose * nitrogenSplit.nh4;
     }
-    result.P += fertilizerPercentageToPpm(fertilizer.elements.P ?? 0) * dose;
-    result.K += fertilizerPercentageToPpm(fertilizer.elements.K ?? 0) * dose;
-    result.Ca += fertilizerPercentageToPpm(fertilizer.elements.Ca ?? 0) * dose;
-    result.Mg += fertilizerPercentageToPpm(fertilizer.elements.Mg ?? 0) * dose;
-    result.S += fertilizerPercentageToPpm(fertilizer.elements.S ?? 0) * dose;
+    for (const key of elementOrder) {
+      if (key === "NO3" || key === "NH4") {
+        continue;
+      }
+      result[key] += fertilizerPercentageToPpm(fertilizer.elements[key] ?? 0) * dose;
+    }
   }
 
   return result;
@@ -145,26 +148,16 @@ export function solveRecipe(targetElements: SolutionElements, fertilizers: Ferti
     return buildSolveResult(targetElements, fertilizers, new Array<number>(fertilizers.length).fill(0));
   }
 
-  const matrix = createSquareMatrix(fertilizers.length);
-  const vector = new Array<number>(fertilizers.length).fill(0);
+  const weightedMatrix = activeElements.map((key) => {
+    const sqrtWeight = Math.sqrt(1 / Math.max(targetElements[key], 1));
+    return fertilizers.map((fertilizer) => fertilizerContribution(fertilizer, key) * sqrtWeight);
+  });
+  const weightedTarget = activeElements.map((key) => {
+    const sqrtWeight = Math.sqrt(1 / Math.max(targetElements[key], 1));
+    return targetElements[key] * sqrtWeight;
+  });
 
-  for (let row = 0; row < fertilizers.length; row += 1) {
-    for (let col = 0; col < fertilizers.length; col += 1) {
-      let sum = 0;
-      for (const key of activeElements) {
-        const weight = 1 / Math.max(targetElements[key], 1);
-        sum += fertilizerContribution(fertilizers[row], key) * fertilizerContribution(fertilizers[col], key) * weight;
-      }
-      matrix[row][col] = sum + (row === col ? 1e-9 : 0);
-    }
-
-    for (const key of activeElements) {
-      const weight = 1 / Math.max(targetElements[key], 1);
-      vector[row] += targetElements[key] * fertilizerContribution(fertilizers[row], key) * weight;
-    }
-  }
-
-  const doses = solveNonNegativeSystem(matrix, vector);
+  const doses = solveNnls(weightedMatrix, weightedTarget);
   return buildSolveResult(targetElements, fertilizers, doses);
 }
 
@@ -208,9 +201,14 @@ function fertilizerContribution(fertilizer: FertilizerInput, key: ElementKey): n
     case "Ca":
     case "Mg":
     case "S":
+    case "Cl":
+    case "Fe":
+    case "Zn":
+    case "B":
+    case "Mn":
+    case "Cu":
+    case "Mo":
       return fertilizerPercentageToPpm(fertilizer.elements[key] ?? 0);
-    default:
-      return 0;
   }
 }
 
@@ -220,13 +218,25 @@ function fertilizerPercentageToPpm(percentage: number): number {
 
 function inferNitrogenSplit(name: string): { no3: number; nh4: number } {
   const normalized = name.toLowerCase();
+  if (
+    (normalized.includes("calcium") && normalized.includes("ammonium") && normalized.includes("nitrate")) ||
+    (normalized.includes("calcium nitrate") && normalized.includes("double salt"))
+  ) {
+    return { no3: 11 / 12, nh4: 1 / 12 };
+  }
   if (normalized.includes("ammonium") && normalized.includes("nitrate")) {
     return { no3: 0.5, nh4: 0.5 };
   }
   if (normalized.includes("ammonium")) {
     return { no3: 0, nh4: 1 };
   }
-  if (normalized.includes("nitrate") || normalized.includes("masterblend")) {
+  if (normalized.includes("urea")) {
+    return { no3: 0, nh4: 1 };
+  }
+  if (normalized.includes("masterblend")) {
+    return { no3: 0.875, nh4: 0.125 };
+  }
+  if (normalized.includes("nitrate")) {
     return { no3: 1, nh4: 0 };
   }
   return { no3: 0.88, nh4: 0.12 };
@@ -247,107 +257,268 @@ function clampNonNegative(value: number): number {
   return value;
 }
 
-function createSquareMatrix(size: number): number[][] {
-  return Array.from({ length: size }, () => new Array<number>(size).fill(0));
+function solveNnls(matrix: number[][], rhs: number[]): number[] {
+  const rows = matrix.length;
+  if (rows === 0) {
+    return [];
+  }
+  const cols = matrix[0].length;
+  if (cols === 0) {
+    return [];
+  }
+
+  const x = new Array<number>(cols).fill(0);
+  const inPassive = new Array<boolean>(cols).fill(false);
+
+  let maxColNorm = 0;
+  for (let col = 0; col < cols; col += 1) {
+    let normSq = 0;
+    for (let row = 0; row < rows; row += 1) {
+      normSq += matrix[row][col] * matrix[row][col];
+    }
+    maxColNorm = Math.max(maxColNorm, Math.sqrt(normSq));
+  }
+  let rhsNormSq = 0;
+  for (let row = 0; row < rows; row += 1) {
+    rhsNormSq += rhs[row] * rhs[row];
+  }
+  const rhsNorm = Math.sqrt(rhsNormSq);
+  if (maxColNorm === 0 || rhsNorm === 0) {
+    return x;
+  }
+
+  // Lawson-Hanson active-set NNLS.
+  const gradTol = 1e-11 * maxColNorm * rhsNorm;
+  const maxOuterIterations = Math.max(30, cols * 5);
+  const maxInnerIterations = Math.max(30, cols * 5);
+
+  for (let outer = 0; outer < maxOuterIterations; outer += 1) {
+    const residual = new Array<number>(rows);
+    for (let row = 0; row < rows; row += 1) {
+      let ax = 0;
+      for (let col = 0; col < cols; col += 1) {
+        if (x[col] !== 0) {
+          ax += matrix[row][col] * x[col];
+        }
+      }
+      residual[row] = rhs[row] - ax;
+    }
+
+    const w = new Array<number>(cols).fill(-Infinity);
+    for (let col = 0; col < cols; col += 1) {
+      if (inPassive[col]) {
+        continue;
+      }
+      let grad = 0;
+      for (let row = 0; row < rows; row += 1) {
+        grad += matrix[row][col] * residual[row];
+      }
+      w[col] = grad;
+    }
+
+    const rejected = new Array<boolean>(cols).fill(false);
+    let entered = -1;
+    let candidateS: number[] | null = null;
+    let passiveIndices: number[] = [];
+
+    while (true) {
+      let bestCol = -1;
+      let bestW = gradTol;
+      for (let col = 0; col < cols; col += 1) {
+        if (!inPassive[col] && !rejected[col] && w[col] > bestW) {
+          bestW = w[col];
+          bestCol = col;
+        }
+      }
+      if (bestCol === -1) {
+        return x.map(clampNonNegative);
+      }
+
+      inPassive[bestCol] = true;
+      passiveIndices = [];
+      for (let col = 0; col < cols; col += 1) {
+        if (inPassive[col]) {
+          passiveIndices.push(col);
+        }
+      }
+
+      const s = solveLeastSquaresPassive(matrix, rhs, passiveIndices);
+      if (s[bestCol] > 0) {
+        entered = bestCol;
+        candidateS = s;
+        break;
+      }
+
+      inPassive[bestCol] = false;
+      rejected[bestCol] = true;
+    }
+
+    if (entered === -1 || candidateS === null) {
+      return x.map(clampNonNegative);
+    }
+
+    let s = candidateS;
+    for (let inner = 0; inner < maxInnerIterations; inner += 1) {
+      let allPositive = true;
+      for (const idx of passiveIndices) {
+        if (s[idx] <= 0) {
+          allPositive = false;
+          break;
+        }
+      }
+      if (allPositive) {
+        for (let col = 0; col < cols; col += 1) {
+          x[col] = inPassive[col] ? s[col] : 0;
+        }
+        break;
+      }
+
+      let alpha = Infinity;
+      let limitingIndex = -1;
+      let maxScale = 0;
+      for (const idx of passiveIndices) {
+        maxScale = Math.max(maxScale, Math.abs(x[idx]), Math.abs(s[idx]));
+        if (s[idx] <= 0) {
+          const denom = x[idx] - s[idx];
+          if (denom > 0) {
+            const ratio = x[idx] / denom;
+            if (ratio < alpha) {
+              alpha = ratio;
+              limitingIndex = idx;
+            }
+          }
+        }
+      }
+      if (!Number.isFinite(alpha) || limitingIndex === -1) {
+        break;
+      }
+
+      const zeroTol = 1e-13 * maxScale;
+      for (const idx of passiveIndices) {
+        x[idx] += alpha * (s[idx] - x[idx]);
+        if (idx === limitingIndex || x[idx] <= zeroTol) {
+          x[idx] = 0;
+          inPassive[idx] = false;
+        }
+      }
+
+      passiveIndices = [];
+      for (let col = 0; col < cols; col += 1) {
+        if (inPassive[col]) {
+          passiveIndices.push(col);
+        }
+      }
+      if (passiveIndices.length === 0) {
+        break;
+      }
+      s = solveLeastSquaresPassive(matrix, rhs, passiveIndices);
+    }
+  }
+
+  return x.map(clampNonNegative);
 }
 
-function solveNonNegativeSystem(matrix: number[][], vector: number[]): number[] {
-  const size = vector.length;
-  const active = new Array<boolean>(size).fill(false);
-  const solution = new Array<number>(size).fill(0);
-  const maxIterations = Math.max(10, size * 2);
-
-  for (let iteration = 0; iteration < maxIterations; iteration += 1) {
-    const freeIndices = active.flatMap((isActive, index) => (isActive ? [] : [index]));
-    if (freeIndices.length === 0) {
-      return solution;
-    }
-
-    const reducedMatrix = createSquareMatrix(freeIndices.length);
-    const reducedVector = new Array<number>(freeIndices.length).fill(0);
-
-    for (let row = 0; row < freeIndices.length; row += 1) {
-      reducedVector[row] = vector[freeIndices[row]];
-      for (let col = 0; col < freeIndices.length; col += 1) {
-        reducedMatrix[row][col] = matrix[freeIndices[row]][freeIndices[col]];
-      }
-      reducedMatrix[row][row] += 1e-9;
-    }
-
-    const reducedSolution = solvePositiveDefiniteSystem(reducedMatrix, reducedVector);
-    let hasNegative = false;
-
-    for (let index = 0; index < solution.length; index += 1) {
-      solution[index] = 0;
-    }
-
-    for (let row = 0; row < freeIndices.length; row += 1) {
-      const value = reducedSolution[row] ?? 0;
-      solution[freeIndices[row]] = value;
-      if (value < -1e-10) {
-        hasNegative = true;
-      }
-    }
-
-    if (!hasNegative) {
-      return solution.map((value) => (value > 0 ? value : 0));
-    }
-
-    let fixedThisRound = false;
-    for (const index of freeIndices) {
-      if (solution[index] < 0) {
-        active[index] = true;
-        solution[index] = 0;
-        fixedThisRound = true;
-      }
-    }
-
-    if (!fixedThisRound) {
-      return solution.map((value) => (value > 0 ? value : 0));
-    }
+function solveLeastSquaresPassive(matrix: number[][], rhs: number[], passiveIndices: number[]): number[] {
+  const rows = matrix.length;
+  const cols = matrix[0].length;
+  const k = passiveIndices.length;
+  const result = new Array<number>(cols).fill(0);
+  if (k === 0) {
+    return result;
   }
 
-  return solution.map((value) => (value > 0 ? value : 0));
-}
+  const work = Array.from({ length: rows }, (_, row) => passiveIndices.map((col) => matrix[row][col]));
+  const qtb = rhs.slice();
+  const perm = passiveIndices.slice();
+  const limit = Math.min(rows, k);
 
-function solvePositiveDefiniteSystem(matrix: number[][], vector: number[]): number[] {
-  const size = vector.length;
-  const lower = createSquareMatrix(size);
+  let maxDiag = 0;
+  let rank = 0;
 
-  for (let row = 0; row < size; row += 1) {
-    for (let col = 0; col <= row; col += 1) {
-      let sum = 0;
-      if (row === col) {
-        for (let index = 0; index < col; index += 1) {
-          sum += lower[row][index] * lower[row][index];
+  for (let step = 0; step < limit; step += 1) {
+    let pivotCol = step;
+    let pivotNormSq = 0;
+    for (let col = step; col < k; col += 1) {
+      let normSq = 0;
+      for (let row = step; row < rows; row += 1) {
+        normSq += work[row][col] * work[row][col];
+      }
+      if (normSq > pivotNormSq) {
+        pivotNormSq = normSq;
+        pivotCol = col;
+      }
+    }
+
+    const pivotNorm = Math.sqrt(pivotNormSq);
+    if (step === 0) {
+      maxDiag = pivotNorm;
+    }
+    if (pivotNorm === 0 || pivotNorm <= 1e-12 * maxDiag) {
+      break;
+    }
+
+    if (pivotCol !== step) {
+      for (let row = 0; row < rows; row += 1) {
+        const tmp = work[row][step];
+        work[row][step] = work[row][pivotCol];
+        work[row][pivotCol] = tmp;
+      }
+      const tmpPerm = perm[step];
+      perm[step] = perm[pivotCol];
+      perm[pivotCol] = tmpPerm;
+    }
+
+    const diag = work[step][step];
+    const alpha = diag >= 0 ? -pivotNorm : pivotNorm;
+    const u = new Array<number>(rows - step);
+    u[0] = diag - alpha;
+    let uNormSq = u[0] * u[0];
+    for (let row = step + 1; row < rows; row += 1) {
+      u[row - step] = work[row][step];
+      uNormSq += u[row - step] * u[row - step];
+    }
+
+    if (uNormSq > 0) {
+      const scale = 2 / uNormSq;
+      work[step][step] = alpha;
+      for (let row = step + 1; row < rows; row += 1) {
+        work[row][step] = 0;
+      }
+
+      for (let col = step + 1; col < k; col += 1) {
+        let dot = 0;
+        for (let row = step; row < rows; row += 1) {
+          dot += u[row - step] * work[row][col];
         }
-        lower[row][col] = Math.sqrt(Math.max(matrix[row][row] - sum, 1e-12));
-      } else {
-        for (let index = 0; index < col; index += 1) {
-          sum += lower[row][index] * lower[col][index];
+        const factor = scale * dot;
+        for (let row = step; row < rows; row += 1) {
+          work[row][col] -= factor * u[row - step];
         }
-        lower[row][col] = (matrix[row][col] - sum) / lower[col][col];
+      }
+
+      let dotRhs = 0;
+      for (let row = step; row < rows; row += 1) {
+        dotRhs += u[row - step] * qtb[row];
+      }
+      const factorRhs = scale * dotRhs;
+      for (let row = step; row < rows; row += 1) {
+        qtb[row] -= factorRhs * u[row - step];
       }
     }
+    rank = step + 1;
   }
 
-  const intermediate = new Array<number>(size).fill(0);
-  for (let row = 0; row < size; row += 1) {
+  const y = new Array<number>(k).fill(0);
+  for (let row = rank - 1; row >= 0; row -= 1) {
     let sum = 0;
-    for (let col = 0; col < row; col += 1) {
-      sum += lower[row][col] * intermediate[col];
+    for (let col = row + 1; col < rank; col += 1) {
+      sum += work[row][col] * y[col];
     }
-    intermediate[row] = (vector[row] - sum) / lower[row][row];
+    y[row] = (qtb[row] - sum) / work[row][row];
   }
 
-  const solution = new Array<number>(size).fill(0);
-  for (let row = size - 1; row >= 0; row -= 1) {
-    let sum = 0;
-    for (let col = size - 1; col > row; col -= 1) {
-      sum += lower[col][row] * solution[col];
-    }
-    solution[row] = (intermediate[row] - sum) / lower[row][row];
+  for (let idx = 0; idx < rank; idx += 1) {
+    result[perm[idx]] = y[idx];
   }
-
-  return solution;
+  return result;
 }
