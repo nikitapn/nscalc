@@ -113,6 +113,10 @@ client-build:
 client-check:
     cd client && npm run check
 
+# Run client unit tests (Node built-in test runner)
+client-test:
+    cd client && npm test
+
 # --- Production packaging & deployment ------------------------------------
 
 # Build a release bundle tarball

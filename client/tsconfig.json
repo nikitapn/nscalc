@@ -24,5 +24,6 @@
     "typeRoots": ["../client/src"]
   },
   "include": ["../client/src/**/*.ts", "../client/src/**/*.d.ts", "../client/src/**/*.js", "../client/src/**/*.svelte"],
+  "exclude": ["../client/src/**/*.test.ts"],
   "references": [{ "path": "./tsconfig.node.json" }]
 }
